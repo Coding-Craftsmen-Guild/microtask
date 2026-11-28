@@ -1,0 +1,106 @@
+# Build on GitHub Actions, push to GHCR, then have Coolify pull and restart.
+#
+# Nothing is built on the Coolify host any more. docker-compose.prod.yml names the images this
+# workflow pushes, and the deploy job pins IMAGE_TAG on the Coolify resource to this commit's tag
+# before deploying. A rollback is setting IMAGE_TAG to an older tag in Coolify and redeploying.
+#
+# Repository secrets: COOLIFY_URL, COOLIFY_TOKEN, COOLIFY_RESOURCE_UUID. Auto-deploy is off on the
+# Coolify resource, so this workflow is the only thing that deploys.
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One deploy at a time. Not cancel-in-progress: a deploy half-way through is worse than a queue.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_PREFIX: ghcr.io/coding-craftsmen-guild/microtask
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - service: api
+            context: .
+            file: apps/api/Dockerfile
+          - service: microtask
+            context: .
+            file: apps/microtask/Dockerfile
+          - service: macroplan
+            context: .
+            file: apps/macroplan/Dockerfile
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve tag
+        id: meta
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:latest
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COOLIFY: ${{ secrets.COOLIFY_URL }}
+      TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+      RESOURCE: ${{ secrets.COOLIFY_RESOURCE_UUID }}
+    steps:
+      - name: Pin IMAGE_TAG on the Coolify resource
+        run: |
+          tag="${GITHUB_SHA::12}"
+          body=$(jq -n --arg tag "$tag" '{data: [{key: "IMAGE_TAG", value: $tag, is_literal: true}]}')
+          curl --fail-with-body -sS -X PATCH -o /dev/null \
+            -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+            -d "$body" "${COOLIFY%/}/api/v1/applications/$RESOURCE/envs/bulk"
+          echo "IMAGE_TAG=$tag"
+
+      # POST, not GET: Coolify answers a GET on /deploy with 405.
+      - name: Deploy and wait for it to finish
+        run: |
+          base="${COOLIFY%/}/api/v1"
+          id=$(curl --fail-with-body -sS -X POST -H "Authorization: Bearer $TOKEN" \
+            "$base/deploy?uuid=$RESOURCE&force=false" | jq -r '.deployments[0].deployment_uuid')
+          echo "Coolify deployment $id"
+          for _ in $(seq 1 100); do
+            status=$(curl -sS -H "Authorization: Bearer $TOKEN" "$base/deployments/$id" | jq -r .status)
+            case "$status" in
+              finished) echo "Deployed ${GITHUB_SHA::12}." >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              failed|cancelled*) echo "Coolify deployment $id ended: $status" >&2; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "Coolify deployment $id still not finished after ~16 minutes" >&2
+          exit 1
