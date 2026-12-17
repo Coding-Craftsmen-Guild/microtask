@@ -1,5 +1,6 @@
 # Production compose file for Coolify. Generated from docker-compose.yml: identical except that each
-# `build:` is replaced by the image .github/workflows/deploy.yml builds and pushes to GHCR, so the
+# `build:` is replaced by the image .github/workflows/deploy.yml builds and pushes to GHCR, and a
+# production-only cloud-cli service backs up api-data. So the
 # Coolify host only pulls and never builds. Keep service and volume names in step with
 # docker-compose.yml: Coolify keys domains by service name, and the data lives in those volumes.
 #
@@ -81,6 +82,49 @@ services:
       NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: ${MACROPLAN_SERVER_ACTIONS_ENCRYPTION_KEY:?MACROPLAN_SERVER_ACTIONS_ENCRYPTION_KEY must be set, a base64 AES-256 key kept stable across deploys}
     expose:
       - '3000'
+
+  # Nightly backup of api-data to Azure Blob, driven by the CC Cloud portal (Enable backups sets the
+  # env vars below on this resource). It runs as uid 1000, the api's `node` user, on purpose: started
+  # as root, the agent hands every backup source to its own uid 1654 and the api could no longer write
+  # /data. As 1000 it reads the store and a restore writes files the api still owns.
+  cloud-cli:
+    image: ghcr.io/coding-craftsmen-guild/cloud-cli:sha-cd1ff6f
+    command: ['run']
+    user: '1000:1000'
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      HOME: /tmp
+      Project__Name: microtask
+      Project__Environment: production
+
+      Storage__ConnectionString: ${AZURE_STORAGE_CONNECTION_STRING}
+      Storage__Container: ${BACKUP_CONTAINER}
+      Storage__CreateContainerIfMissing: 'false'
+      Storage__BaseFolder: projects
+
+      Backups__0__Name: api-data
+      Backups__0__Provider: FileSystem
+      Backups__0__Source: /data
+
+      Retention__Enabled: 'true'
+      Retention__KeepLast: '14'
+      Retention__MinKeep: '3'
+      Retention__DryRun: 'false'
+
+      Slack__WebhookUrl: ${SLACK_WEBHOOK_URL}
+      Slack__NotifyOnSuccess: 'true'
+
+      HealthCheck__Targets__0__Name: microtask
+      HealthCheck__Targets__0__Url: https://microtask.ccguild.net
+      HealthCheck__Targets__0__ExpectedStatus: '200'
+
+      Portal__Url: https://portal.cloud.ccguild.net
+      Portal__Token: ${PORTAL_AGENT_TOKEN}
+    # Writable so a restore can put the store back.
+    volumes:
+      - api-data:/data
+    mem_limit: 256m
 
 volumes:
   api-data:
